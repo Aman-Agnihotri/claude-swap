@@ -14,7 +14,7 @@ from rich.cells import cell_len
 from rich.text import Text
 from textual.widgets import ListItem, Static
 
-from claude_swap import oauth, pace, subscription
+from claude_swap import expected_pace, oauth, pace, subscription
 from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
 from claude_swap.models import AccountSnapshot
 from claude_swap.oauth import FIVE_HOUR_LABEL
@@ -35,17 +35,32 @@ def usage_bar(
     *,
     stale: bool = False,
     threshold: float | None = None,
+    expected: float | None = None,
+    show_expected: bool = True,
     palette: Palette = Palette.DARK,
 ) -> Text:
-    """One full bar line: ``5h ━━━━╸────┃──  47%  resets 2h 13m · 20:39``."""
+    """One full bar line: ``5h ━━━━╸────┃──  47%  resets 2h 13m · 20:39``.
+
+    ``expected`` (``expected_pace``) adds its marker to the bar and, unless
+    ``show_expected`` is False, ``exp NN%`` after the figure."""
     text = Text()
     text.append(f"{label} ", style=palette.muted)
-    text.append(bar_cells(pct, width, stale=stale, threshold=threshold, palette=palette))
+    text.append(
+        bar_cells(
+            pct, width, stale=stale, threshold=threshold, expected=expected,
+            palette=palette,
+        )
+    )
     if pct is None:
         text.append("  usage unknown", style=palette.muted)
     else:
         color = palette.severity(pct)
         text.append(f" {pct:3.0f}%", style=f"{color} dim" if stale else color)
+        if expected is not None and show_expected:
+            text.append(
+                expected_pace.expected_text(expected),
+                style=f"{palette.muted} dim" if stale else palette.muted,
+            )
     if suffix:
         text.append(f"  {suffix}", style=palette.muted)
     return text
@@ -308,6 +323,17 @@ def account_card_text(
         # spend row degrading doesn't cost the 5h/7d rows their clocks
         if suffix_full != suffix and row_overhead + len(suffix_full) <= width:
             suffix = suffix_full
+        # The expected-pace marker is always drawn on a row that has a figure;
+        # its "exp NN%" takes only columns the row leaves free.
+        expected = None
+        if pct is not None:
+            expected = expected_pace.expected_pct(
+                acc.usage.last_good, label, fetched_at=acc.usage.fetched_at, now=now
+            )
+        show_expected = expected is not None and (
+            row_overhead + len(expected_pace.expected_text(expected)) + len(suffix)
+            <= width
+        )
         row_line = switch_line(label, threshold, weekly_threshold)
         text.append("\n    ")
         text.append(
@@ -318,6 +344,8 @@ def account_card_text(
                 bar_width,
                 stale=stale,
                 threshold=row_line,
+                expected=expected,
+                show_expected=show_expected,
                 palette=palette,
             )
         )
