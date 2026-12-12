@@ -1,0 +1,224 @@
+name: Custom upstream update
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Rebuild and test latest stable release without publishing'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: custom-upstream-update
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'Aman-Agnihotri/claude-swap' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      build: ${{ steps.prepare.outputs.build }}
+      tag: ${{ steps.prepare.outputs.tag }}
+      version: ${{ steps.prepare.outputs.version }}
+      sha: ${{ steps.prepare.outputs.sha }}
+    steps:
+      - name: Prepare exact candidate from stable upstream tag
+        id: prepare
+        shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          upstream=https://github.com/realiti4/claude-swap.git
+          fork=https://github.com/Aman-Agnihotri/claude-swap.git
+          tag=$(git ls-remote --tags --refs "$upstream" |
+            sed -nE 's@^[[:xdigit:]]+[[:space:]]+refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$@\1@p' |
+            sort -V | tail -n1)
+          test -n "$tag"
+          version=$(printf '%s' "$tag" | cut -c2-)
+          custom="$tag-aman.1"
+          echo "tag=$custom" >> "$GITHUB_OUTPUT"
+          echo "version=$version+aman.1" >> "$GITHUB_OUTPUT"
+          existing=$(git ls-remote --refs "$fork" "refs/tags/$custom")
+          if [[ -n "$existing" && "$DRY_RUN" != true ]]; then
+            echo "Already published: $custom"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git init "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags "$upstream" "refs/tags/$tag:refs/tags/upstream-base"
+          git fetch --no-tags "$fork" refs/tags/v1.6.0-aman.1:refs/tags/feature-base
+          git switch -c candidate upstream-base
+          feature=b6eab78064423945227ee53e4fec8ab349226e69
+          git merge-base --is-ancestor "$feature" feature-base
+          git cherry-pick "$feature"
+
+          # Change only the project version and its local lockfile entry.
+          # Refuse to guess if upstream changes the metadata format.
+          python3 - "$version" <<'PY'
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          old = sys.argv[1]
+          new = old + "+aman.1"
+          project = pathlib.Path("pyproject.toml")
+          raw = project.read_text(encoding="utf-8")
+          assert tomllib.loads(raw)["project"]["version"] == old
+          blocks = re.split(r"(?=^\[)", raw, flags=re.M)
+          for i, block in enumerate(blocks):
+              if block.startswith("[project]\n"):
+                  blocks[i], count = re.subn(
+                      r'^version = "' + re.escape(old) + r'"$', 
+                      'version = "' + new + '"', block, flags=re.M)
+                  assert count == 1
+          updated = "".join(blocks)
+          assert tomllib.loads(updated)["project"]["version"] == new
+          project.write_text(updated, encoding="utf-8")
+
+          lock = pathlib.Path("uv.lock")
+          raw = lock.read_text(encoding="utf-8")
+          blocks = re.split(r"(?=^\[\[package\]\]$)", raw, flags=re.M)
+          matches = 0
+          for i, block in enumerate(blocks):
+              if re.search(r'^name = "claude-swap"$', block, re.M):
+                  blocks[i], count = re.subn(
+                      r'^version = "' + re.escape(old) + r'"$',
+                      'version = "' + new + '"', block, flags=re.M)
+                  assert count == 1
+                  matches += 1
+          assert matches == 1
+          updated = "".join(blocks)
+          packages = tomllib.loads(updated)["package"]
+          assert any(p["name"] == "claude-swap" and p["version"] == new for p in packages)
+          lock.write_text(updated, encoding="utf-8")
+          PY
+          git add pyproject.toml uv.lock
+          git diff --cached --check
+          git commit -m "Version $version+aman.1"
+          git diff --check upstream-base HEAD
+          test -z "$(git status --porcelain)"
+          git bundle create "$RUNNER_TEMP/candidate.bundle" candidate
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "build=true" >> "$GITHUB_OUTPUT"
+      - name: Save immutable candidate
+        if: steps.prepare.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: custom-candidate
+          path: ${{ runner.temp }}/candidate.bundle
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: custom-candidate
+      - name: Check out exact candidate
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          git clone --branch candidate candidate.bundle source
+          test "$(git -C source rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - name: Install locked dependencies
+        working-directory: source
+        run: uv sync --locked
+      - name: Custom regression tests
+        working-directory: source
+        run: uv run --locked pytest tests/test_expected_usage_pace.py
+      - name: Full upstream test suite
+        working-directory: source
+        run: uv run --locked pytest -o faulthandler_timeout=600
+      - name: Verify package builds and version
+        working-directory: source
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          uv build
+          test "$(uv run --locked cswap --version)" = "cswap $EXPECTED_VERSION"
+
+  publish:
+    needs: [prepare, test]
+    if: needs.test.result == 'success' && (github.event_name == 'schedule' || inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: custom-candidate
+      # This job does not check out or execute the upstream candidate.
+      - name: Publish the tested source commit and release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ needs.prepare.outputs.sha }}
+          CUSTOM_TAG: ${{ needs.prepare.outputs.tag }}
+          CUSTOM_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          git init --bare "$RUNNER_TEMP/publish.git"
+          cd "$RUNNER_TEMP/publish.git"
+          git fetch "$GITHUB_WORKSPACE/candidate.bundle" refs/heads/candidate:refs/heads/candidate
+          test "$(git rev-parse refs/heads/candidate)" = "$CANDIDATE_SHA"
+          fork="https://github.com/$GITHUB_REPOSITORY.git"
+          if [[ -n "$(git ls-remote --refs "$fork" "refs/tags/$CUSTOM_TAG")" ]]; then
+            echo "Tag appeared during this run; refusing to replace it."
+            exit 1
+          fi
+          gh auth setup-git
+          git tag "$CUSTOM_TAG" "$CANDIDATE_SHA"
+          git push "$fork" "refs/tags/$CUSTOM_TAG"
+          gh release create "$CUSTOM_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Claude Swap $CUSTOM_VERSION" \
+            --notes "Expected usage pace customization. Targeted tests, full suite and package build passed on Windows, Linux and macOS. CI: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+  notify:
+    needs: [prepare, test, publish]
+    if: always() && (needs.prepare.result == 'failure' || needs.test.result == 'failure' || needs.publish.result == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open one issue for manual review
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUSTOM_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          title="Custom upstream update needs attention"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+            --json title --jq '.[] | select(.title == "Custom upstream update needs attention") | .title')
+          if [[ -z "$existing" ]]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" \
+              --body "Candidate: $CUSTOM_TAG. An update failed or conflicted; no untested candidate was published. Review $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. If the tested tag was pushed but release creation failed, inspect it before retrying."
+          fi
