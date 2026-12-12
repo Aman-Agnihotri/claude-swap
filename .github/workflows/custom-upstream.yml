@@ -62,6 +62,12 @@ jobs:
           feature=b6eab78064423945227ee53e4fec8ab349226e69
           git merge-base --is-ancestor "$feature" feature-base
           git cherry-pick "$feature"
+          # The test-only follow-up pins both layout renders to one clock.
+          # Fetch its branch, but apply only the reviewed immutable commit.
+          git fetch --no-tags "$fork" refs/heads/feat/expected-usage-pace-v1.6:refs/remotes/fork/pace-v1.6
+          test_fix=035a383479732866a996f4f262115c2e7716f6fa
+          git merge-base --is-ancestor "$test_fix" refs/remotes/fork/pace-v1.6
+          git cherry-pick "$test_fix"
 
           # Change only the project version and its local lockfile entry.
           # Refuse to guess if upstream changes the metadata format.
@@ -216,6 +222,12 @@ jobs:
         run: |
           set -euo pipefail
           title="Custom upstream update needs attention"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf '### Custom update needs attention\n\nCandidate: %s. Review [the failed run](%s).\n' "${CUSTOM_TAG:-unknown}" "$run_url" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq '.has_issues')" != true ]]; then
+            echo "::warning::Repository Issues are disabled. Failure recorded in the run summary; enable Issues to receive issue notifications."
+            exit 0
+          fi
           existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
             --json title --jq '.[] | select(.title == "Custom upstream update needs attention") | .title')
           if [[ -z "$existing" ]]; then
