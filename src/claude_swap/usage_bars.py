@@ -65,6 +65,8 @@ BAR_FILLED = "━"
 BAR_HALF = "╸"
 BAR_EMPTY = "─"
 BAR_TICK = "┃"
+# Expected-pace marker (``expected_pace``); the switch tick wins a shared cell.
+BAR_EXPECTED = "│"
 
 # Bar width bounds of the TUI card. The CLI rows share the upper one and
 # have a floor of their own (``list_view.ROW_BAR_MIN``).
@@ -180,9 +182,12 @@ def bar_cells(
     *,
     stale: bool = False,
     threshold: float | None = None,
+    expected: float | None = None,
     palette: Palette = Palette.DARK,
 ) -> Text:
-    """Just the bar glyphs: severity-coloured fill, track, optional tick."""
+    """Just the bar glyphs: severity-coloured fill, track, optional tick, and
+    an optional expected-pace marker at ``expected`` percent, which the tick
+    hides when both land on one cell."""
     text = Text()
     if pct is None:
         text.append(BAR_EMPTY * width, style=palette.track)
@@ -194,11 +199,19 @@ def bar_cells(
     tick_at: int | None = None
     if threshold is not None:
         tick_at = min(width - 1, max(0, round(threshold / 100.0 * width)))
+    expected_at: int | None = None
+    if expected is not None:
+        expected_at = min(width - 1, max(0, round(expected / 100.0 * width)))
     color = palette.severity(pct)
     fill_style = f"{color} dim" if stale else color
     for i in range(width):
         if tick_at is not None and i == tick_at:
             text.append(BAR_TICK, style=palette.sev_warn)
+        elif expected_at is not None and i == expected_at:
+            text.append(
+                BAR_EXPECTED,
+                style=f"{palette.foreground} dim" if stale else palette.foreground,
+            )
         elif i < full:
             text.append(BAR_FILLED, style=fill_style)
         elif i == full and half:
