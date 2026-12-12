@@ -258,9 +258,12 @@ class TestCard:
         # The customization only adds: drop every "  exp NN%" and the card is
         # upstream's card, cell for cell, apart from the marker glyph itself.
         acc = make_account()
-        card = account_card_text(acc, width).plain
+        # Both renders must see the same countdown; wall-clock ticks can
+        # otherwise change e.g. "2h" into "1h 59m" between comparisons.
+        now = time.time()
+        card = account_card_text(acc, width, now=now).plain
         monkeypatch.setattr(expected_pace, "expected_pct", lambda *a, **k: None)
-        upstream = account_card_text(acc, width).plain
+        upstream = account_card_text(acc, width, now=now).plain
         lines, base = card.splitlines(), upstream.splitlines()
         assert len(lines) == len(base)
         for line, plain in zip(lines, base):
